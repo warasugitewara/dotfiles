@@ -20,7 +20,8 @@ Windows の Bluetooth スタックは LDAC をデコードできず、同時に�
 2. `nu build-ldacdec.nu` — `ldacdec.dll` をビルド（git と MinGW の gcc が必要）
 3. `uv sync` — `.venv` を作る
 4. `nu install-task.nu` — ログオン時に自動起動するタスク「LDAC Receiver」を登録して起動
-5. スマホから「W-PC LDAC」とペアリングし、開発者向けオプションで LDAC / 音質優先にする
+5. `nu pair.nu` — 120 秒間だけペアリングを受け付ける。その間にスマホから「W-PC LDAC」とペアリングし、
+   開発者向けオプションで LDAC / 音質優先にする
 
 別のドングルを使うときは `--transport usb:VID:PID` を変える（`uv run bumble-usb-probe` で確認）。
 
@@ -31,8 +32,19 @@ Windows の Bluetooth スタックは LDAC をデコードできず、同時に�
 | `ldac_rx.py` | 本体。ドングルが無い・抜けた・スリープ復帰のときは 5 秒ごとに再試行する |
 | `build-ldacdec.nu` / `ldacdec.dll` | デコーダのビルドと成果物（DLL は追跡しない） |
 | `install-task.nu` | タスク登録。`--uninstall` で解除 |
+| `pair.nu` | 常駐側にペアリング受付を 120 秒間開かせる |
 | `%LOCALAPPDATA%\ldac-rx\keys.json` | ペアリング鍵（**リポに入れない**） |
 | `%LOCALAPPDATA%\ldac-rx\ldac-rx.log` | ログ（スマホの MAC が出るためリポに入れない） |
+
+## セキュリティ
+
+- **ペアリング**: スピーカーには入出力手段が無いので Just Works（MITM 保護なし）。代わりに
+  普段は発見不可で、登録済みの機器だけ接続を受け付ける（未登録は即切断）。ペアリングは `pair.nu` の
+  120 秒窓の中だけで、1 台受け付けると閉じる。接続から 15 秒以内に暗号化されない相手も切断する
+  （アドレスを偽装しても鍵が無ければここで落ちる）
+- **デコーダ**: libldacdec は入力長を検査せず、ヘッダのサンプルレート番号 4〜7 やチャンネル設定 3 で
+  表の範囲外を読む。`ldac_rx.py` 側でフレームヘッダを検証し、ゼロ埋めの固定バッファに写してから渡す。
+  不正なフレームを含むパケットは丸ごと捨てる
 
 ## 調べるとき
 

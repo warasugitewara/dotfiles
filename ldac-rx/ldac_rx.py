@@ -38,6 +38,9 @@ from bumble.transport import open_transport
 HERE = pathlib.Path(__file__).resolve().parent
 DATA_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA", pathlib.Path.home())) / "ldac-rx"
 RETRY_SECONDS = 5
+PAIR_REQUEST = DATA_DIR / "pair-request"  # pair.nu が作る。常駐側が見つけたら窓を開いて消す
+PAIR_WINDOW_SECONDS = 120
+ENCRYPTION_TIMEOUT_SECONDS = 15
 
 log = logging.getLogger("ldac_rx")
 
@@ -50,6 +53,37 @@ LDAC_CM_STEREO = 0x01
 LDACBT_SMPL_FMT_F32 = 5
 CHANNELS = 2
 BYTES_PER_FRAME = 4 * CHANNELS  # float32 stereo
+
+# LDAC フレームヘッダ (MSB first): syncword 8 / sample rate id 3 / channel config 2 / frame length-1 9 / status 2
+LDAC_SYNCWORD = 0xAA
+LDAC_HEADER_BYTES = 3
+LDAC_MAX_SAMPLE_RATE_ID = 3  # libldacdec の表は 4 要素 (44.1/48/88.2/96k)。4-7 は範囲外を読む
+LDAC_STEREO_CHANNEL_CONFIGS = (1, 2)  # 0=mono / 1=dual / 2=stereo。表は 3 要素で 3 は範囲外
+LDAC_MAX_FRAME_SAMPLES = 256
+MAX_PCM_BYTES = LDAC_MAX_FRAME_SAMPLES * BYTES_PER_FRAME
+# libldacdec は入力長を見ずに読み進め、PeekInt は数バイト先読みする。
+# 1 フレームずつゼロ埋めの固定バッファへ写してから渡し、読み過ぎてもこの中に収める
+DECODER_INPUT_BYTES = 4096
+
+
+def parse_ldac_header(data: bytes, offset: int) -> int | None:
+    """offset のフレームヘッダを検証し、フレーム全体のバイト数を返す。不正なら None."""
+    if len(data) - offset < LDAC_HEADER_BYTES:
+        return None
+    b0, b1, b2 = data[offset], data[offset + 1], data[offset + 2]
+    if b0 != LDAC_SYNCWORD:
+        return None
+    sample_rate_id = b1 >> 5
+    channel_config = (b1 >> 3) & 0x03
+    frame_length = (((b1 & 0x07) << 6) | (b2 >> 2)) + 1
+    if sample_rate_id > LDAC_MAX_SAMPLE_RATE_ID:
+        return None
+    if channel_config not in LDAC_STEREO_CHANNEL_CONFIGS:
+        return None
+    total = LDAC_HEADER_BYTES + frame_length
+    if total > len(data) - offset:
+        return None
+    return total
 
 
 # ----------------------------------------------------------------------------
@@ -67,7 +101,7 @@ class LdacDecoder:
         lib.ldacBT_decode.restype = ctypes.c_int
         lib.ldacBT_decode.argtypes = [
             ctypes.c_void_p,
-            ctypes.c_char_p,
+            ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_int,
@@ -78,9 +112,12 @@ class LdacDecoder:
         lib.ldacBT_free_handle.argtypes = [ctypes.c_void_p]
         self._lib = lib
         self._handle: int | None = None
-        self._pcm = ctypes.create_string_buffer(256 * BYTES_PER_FRAME * 4)
+        self._input = ctypes.create_string_buffer(DECODER_INPUT_BYTES)
+        # 検証済みヘッダなら最大 MAX_PCM_BYTES。余裕を持たせて 4 倍確保する
+        self._pcm = ctypes.create_string_buffer(MAX_PCM_BYTES * 4)
         self._used = ctypes.c_int(0)
         self._pcm_sz = ctypes.c_int(0)
+        self.rejected = 0
 
     def reset(self) -> None:
         if self._handle is not None:
@@ -95,30 +132,45 @@ class LdacDecoder:
         self._handle = handle
 
     def decode(self, data: bytes) -> bytes:
-        """RTP ペイロード中の LDAC フレーム列 (先頭 1 バイトのヘッダは除去済み) を PCM にする."""
+        """RTP ペイロード中の LDAC フレーム列 (先頭 1 バイトのヘッダは除去済み) を PCM にする.
+
+        入力は無線で届いた信頼できないデータ。ヘッダを検証できたフレームだけを
+        固定バッファに写してデコーダへ渡し、1 つでも不正ならパケットごと捨てる。
+        """
         if self._handle is None:
             return b""
         out = bytearray()
         offset = 0
         n = len(data)
         while offset < n:
-            chunk = data[offset:]
+            total = parse_ldac_header(data, offset)
+            if total is None or total > DECODER_INPUT_BYTES:
+                self._reject("ヘッダ不正", offset, n)
+                return b""
+            ctypes.memset(self._input, 0, DECODER_INPUT_BYTES)
+            ctypes.memmove(self._input, data[offset : offset + total], total)
             rc = self._lib.ldacBT_decode(
                 self._handle,
-                chunk,
+                self._input,
                 self._pcm,
                 LDACBT_SMPL_FMT_F32,
-                len(chunk),
+                total,
                 ctypes.byref(self._used),
                 ctypes.byref(self._pcm_sz),
             )
-            used = self._used.value
-            if rc != 0 or used <= 0:
-                log.debug("decode error rc=%d used=%d at %d/%d", rc, used, offset, n)
-                break
-            out += self._pcm.raw[: self._pcm_sz.value]
-            offset += used
+            pcm_size = self._pcm_sz.value
+            if rc != 0 or self._used.value != total or not 0 < pcm_size <= MAX_PCM_BYTES:
+                self._reject(f"デコード失敗 rc={rc} used={self._used.value} pcm={pcm_size}", offset, n)
+                return b""
+            out += self._pcm.raw[:pcm_size]
+            offset += total
         return bytes(out)
+
+    def _reject(self, reason: str, offset: int, n: int) -> None:
+        self.rejected += 1
+        # 不正パケットが続いてもログが溢れないよう、最初と 100 回ごとだけ出す
+        if self.rejected == 1 or self.rejected % 100 == 0:
+            log.warning("LDAC パケットを破棄 (%s, %d/%d, 累計 %d)", reason, offset, n, self.rejected)
 
 
 # ----------------------------------------------------------------------------
@@ -219,7 +271,7 @@ class Player:
         def callback(outdata, frames, time_info, status) -> None:  # noqa: ARG001
             ring.read_into(memoryview(outdata).cast("B"))
 
-        self.stream = sd.RawOutputStream(
+        stream = sd.RawOutputStream(
             samplerate=rate,
             channels=CHANNELS,
             dtype="float32",
@@ -228,12 +280,13 @@ class Player:
             extra_settings=extra,
             callback=callback,
         )
-        self.stream.start()
+        stream.start()
+        self.stream = stream
         log.info(
             "出力開始: %s @ %d Hz (出力遅延 %.0f ms + 先行バッファ %d ms)",
             sd.query_devices(index)["name"],
             rate,
-            self.stream.latency * 1000,
+            stream.latency * 1000,
             self.prebuffer_ms,
         )
 
@@ -334,6 +387,11 @@ class LdacSink:
     def __init__(self, player: Player, decoder: LdacDecoder) -> None:
         self.player = player
         self.decoder = decoder
+        # admit() で「登録済み (または窓内で新規) かつ暗号化済み」と確認した ACL ハンドル。
+        # ここに無い接続から来た音声はデコーダに渡さない
+        self.admitted: set[int] = set()
+        self.connection = None
+        self.dropped_unadmitted = 0
         self.rate = 0
         self.packets = 0
         self.bytes = 0
@@ -355,6 +413,7 @@ class LdacSink:
         )
 
     def on_avdtp_connection(self, protocol) -> None:
+        self.connection = protocol.l2cap_channel.connection
         sink = protocol.add_sink(self.capabilities())
         sink.on("configuration", lambda: self.on_configuration(sink.configuration))
         sink.on("start", self.on_start)
@@ -383,7 +442,16 @@ class LdacSink:
         log.info("停止/サスペンド")
         self.player.stop()
 
+    def is_trusted(self) -> bool:
+        conn = self.connection
+        return conn is not None and conn.is_encrypted and conn.handle in self.admitted
+
     def on_rtp_packet(self, packet: MediaPacket) -> None:
+        if not self.is_trusted():
+            self.dropped_unadmitted += 1
+            if self.dropped_unadmitted == 1 or self.dropped_unadmitted % 500 == 0:
+                log.warning("未認証の接続からの音声を破棄 (累計 %d)", self.dropped_unadmitted)
+            return
         payload = packet.payload
         if not payload:
             return
@@ -425,38 +493,104 @@ async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> 
         device.sdp_service_records = {
             0x00010001: make_audio_sink_service_sdp_records(0x00010001)
         }
+        # スピーカーには入出力手段が無いため Just Works しか使えない (MITM 保護なし)。
+        # その代わり、ペアリングは pair.nu で開く時間窓の中だけ受け付ける
         device.pairing_config_factory = lambda connection: PairingConfig(mitm=False)
         await device.power_on()
+        keystore = device.keystore
+        if keystore is None:
+            raise RuntimeError("keystore を開けない")
 
-        async def set_scan(enabled: bool) -> None:
-            # 接続中は inquiry scan / page scan を止めて、無線の時間を受信に回す
-            await device.set_discoverable(enabled)
-            await device.set_connectable(enabled)
+        pairing_until = 0.0
+        connected = False
+
+        def pairing_open() -> bool:
+            return time.monotonic() < pairing_until
+
+        async def apply_scan() -> None:
+            # 接続中はスキャンを全部止めて無線の時間を受信に回す。
+            # 未接続時は接続だけ受け付け、発見可能にするのはペアリング窓の間だけ
+            await device.set_discoverable(not connected and pairing_open())
+            await device.set_connectable(not connected)
+
+        async def pairing_watch() -> None:
+            nonlocal pairing_until
+            was_open = False
+            while True:
+                if PAIR_REQUEST.exists():
+                    PAIR_REQUEST.unlink(missing_ok=True)
+                    pairing_until = time.monotonic() + PAIR_WINDOW_SECONDS
+                    log.info("ペアリング受付を開始 (%d 秒間、'%s' として発見可能)", PAIR_WINDOW_SECONDS, args.name)
+                    await apply_scan()
+                if was_open and not pairing_open():
+                    log.info("ペアリング受付を終了")
+                    await apply_scan()
+                was_open = pairing_open()
+                await asyncio.sleep(1)
+
+        async def admit(connection) -> None:
+            """登録済みの相手か、ペアリング窓の中の相手だけを通し、暗号化を必須にする."""
+            nonlocal pairing_until
+            peer = str(connection.peer_address)
+            bonded = await keystore.get(peer) is not None
+            if not bonded and not pairing_open():
+                log.warning("未登録の機器を切断: %s (ペアリングするなら pair.nu)", peer)
+                await connection.disconnect()
+                return
+            if not bonded:
+                pairing_until = 0.0  # 1 台受け付けたら窓を閉じる
+                log.info("新しい機器のペアリングを受け付け: %s", peer)
+            # アドレスを偽装しただけの相手は鍵を持たず暗号化できないので、ここで落とす
+            for _ in range(ENCRYPTION_TIMEOUT_SECONDS * 10):
+                if connection.is_encrypted or connection.handle not in device.connections:
+                    break
+                await asyncio.sleep(0.1)
+            if connection.handle not in device.connections:
+                return
+            if not connection.is_encrypted:
+                log.warning("%d 秒以内に暗号化されなかったため切断: %s", ENCRYPTION_TIMEOUT_SECONDS, peer)
+                await connection.disconnect()
+                return
+            ldac.admitted.add(connection.handle)
+            log.info("認証済みとして受け付け: %s", peer)
 
         def on_connection(connection) -> None:
+            nonlocal connected
             log.info("接続: %s", connection.peer_address)
+            connected = True
             loop = asyncio.get_running_loop()
-            loop.create_task(set_scan(False))
+            loop.create_task(apply_scan())
+            loop.create_task(admit(connection))
             if args.diag:
                 loop.create_task(rssi_loop(device, connection))
 
             def on_disconnection(reason) -> None:
+                nonlocal connected
                 log.info("切断 (reason=%s)", reason)
+                connected = False
+                ldac.admitted.discard(connection.handle)
                 player.stop()
-                loop.create_task(set_scan(True))
+                loop.create_task(apply_scan())
 
             connection.on("disconnection", on_disconnection)
 
         device.on("connection", on_connection)
         Listener.for_device(device).on("connection", ldac.on_avdtp_connection)
 
-        await set_scan(True)
+        if args.pair:
+            pairing_until = time.monotonic() + PAIR_WINDOW_SECONDS
+        await apply_scan()
         log.info(
-            "待機中: '%s' (%s)",
+            "待機中: '%s' (%s)%s",
             args.name,
             device.public_address.to_string(with_type_qualifier=False),
+            " / ペアリング受付中" if pairing_open() else "",
         )
-        await hci_source.terminated
+        watcher = asyncio.get_running_loop().create_task(pairing_watch())
+        try:
+            await hci_source.terminated
+        finally:
+            watcher.cancel()
 
 
 def setup_logging(verbose: bool) -> None:
@@ -486,6 +620,7 @@ async def main() -> None:
     ap.add_argument("--prebuffer-ms", type=int, default=80)
     ap.add_argument("--latency", default="low", help="PortAudio の出力遅延 (low/high/秒数)")
     ap.add_argument("--diag", action="store_true", help="受信レート・USB 受信間隔・RSSI をログに出す")
+    ap.add_argument("--pair", action="store_true", help=f"起動から {PAIR_WINDOW_SECONDS} 秒間ペアリングを受け付ける")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 

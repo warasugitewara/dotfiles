@@ -91,6 +91,9 @@ def main [--uninstall] {
         + "', [IO.File]::ReadAllText('" + $utf8_path
         + "', [Text.Encoding]::UTF8), [Text.Encoding]::Unicode)")
 
+    # 動いている旧版を止めないと、/Run が IgnoreNew で無視されて旧版が動き続ける
+    try { ^schtasks /End /TN $TASK_NAME | ignore }
+    sleep 2sec  # 旧版がドングルを手放すまで待つ
     ^schtasks /Create /TN $TASK_NAME /XML $xml_path /F
     rm --force $utf8_path $xml_path
 
