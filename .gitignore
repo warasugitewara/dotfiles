@@ -94,3 +94,7 @@ npm/npmrc
 
 # マシン固有の値 (固定 IP・インターフェース名) を含むため dotfiles-sec (~/.config/nic-watchdog) で管理する。
 windows/nic-watchdog/
+
+# ldac-rx のビルド成果物 (build-ldacdec.nu で作る。-march=native のためマシン固有)。
+# ペアリング鍵とログは %LOCALAPPDATA%\ldac-rx に置くのでリポには来ない。
+ldac-rx/ldacdec.dll
