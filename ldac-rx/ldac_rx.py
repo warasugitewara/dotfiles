@@ -31,7 +31,7 @@ from bumble.a2dp import (
 )
 from bumble.avdtp import AVDTP_AUDIO_MEDIA_TYPE, Listener, MediaCodecCapabilities
 from bumble.device import Device, DeviceConfiguration
-from bumble.pairing import PairingConfig
+from bumble.pairing import PairingConfig, PairingDelegate
 from bumble.rtp import MediaPacket
 from bumble.transport import open_transport
 
@@ -480,6 +480,34 @@ class LdacSink:
             self._last_stat = now
 
 
+class WindowedPairingDelegate(PairingDelegate):
+    """ペアリング (鍵の新規作成・上書き) を受付窓の中だけ許可する.
+
+    登録済みアドレスを偽装した相手がペアリングをやり直して鍵を上書きするのも、ここで止める。
+    こちらは NoInputNoOutput なので Just Works は confirm(auto=True) に来る。
+    PIN を使う旧式ペアリングは既定の get_string() が None を返して拒否される。
+    """
+
+    def __init__(self, is_open) -> None:
+        super().__init__()
+        self._is_open = is_open
+
+    def _decide(self, what: str) -> bool:
+        if self._is_open():
+            return True
+        log.warning("受付窓の外のペアリング要求を拒否 (%s)。ペアリングするなら pair.nu", what)
+        return False
+
+    async def accept(self) -> bool:
+        return self._decide("accept")
+
+    async def confirm(self, auto: bool = False) -> bool:
+        return self._decide("confirm")
+
+    async def compare_numbers(self, number: int, digits: int) -> bool:
+        return self._decide("compare_numbers")
+
+
 async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> None:
     """ドングルを開いて待ち受ける。ドングルが抜ける等でトランスポートが終わったら戻る."""
     async with await open_transport(args.transport) as (hci_source, hci_sink):
@@ -495,7 +523,8 @@ async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> 
         }
         # スピーカーには入出力手段が無いため Just Works しか使えない (MITM 保護なし)。
         # その代わり、ペアリングは pair.nu で開く時間窓の中だけ受け付ける
-        device.pairing_config_factory = lambda connection: PairingConfig(mitm=False)
+        delegate = WindowedPairingDelegate(lambda: pairing_open())
+        device.pairing_config_factory = lambda connection: PairingConfig(mitm=False, delegate=delegate)
         await device.power_on()
         keystore = device.keystore
         if keystore is None:
@@ -530,7 +559,6 @@ async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> 
 
         async def admit(connection) -> None:
             """登録済みの相手か、ペアリング窓の中の相手だけを通し、暗号化を必須にする."""
-            nonlocal pairing_until
             peer = str(connection.peer_address)
             bonded = await keystore.get(peer) is not None
             if not bonded and not pairing_open():
@@ -538,8 +566,8 @@ async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> 
                 await connection.disconnect()
                 return
             if not bonded:
-                pairing_until = 0.0  # 1 台受け付けたら窓を閉じる
-                log.info("新しい機器のペアリングを受け付け: %s", peer)
+                # 窓はペアリング完了 (on_paired) で閉じる。ここで閉じると後続の confirm が拒否される
+                log.info("新しい機器のペアリングを待つ: %s", peer)
             # アドレスを偽装しただけの相手は鍵を持たず暗号化できないので、ここで落とす
             for _ in range(ENCRYPTION_TIMEOUT_SECONDS * 10):
                 if connection.is_encrypted or connection.handle not in device.connections:
@@ -563,6 +591,14 @@ async def run_once(args: argparse.Namespace, ldac: LdacSink, player: Player) -> 
             loop.create_task(admit(connection))
             if args.diag:
                 loop.create_task(rssi_loop(device, connection))
+
+            def on_paired() -> None:
+                nonlocal pairing_until
+                if pairing_open():
+                    pairing_until = 0.0  # 1 台ペアリングしたら窓を閉じる
+                    log.info("ペアリング完了、受付を終了: %s", connection.peer_address)
+
+            connection.on(connection.EVENT_CLASSIC_PAIRING, on_paired)
 
             def on_disconnection(reason) -> None:
                 nonlocal connected
